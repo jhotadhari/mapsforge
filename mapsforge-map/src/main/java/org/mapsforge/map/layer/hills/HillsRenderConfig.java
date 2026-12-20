@@ -1,6 +1,7 @@
 /*
  * Copyright 2017-2022 usrusr
  * Copyright 2024 Sublimis
+ * Copyright 2026 jhotadhari
  *
  * This program is free software: you can redistribute it and/or modify it under the
  * terms of the GNU Lesser General Public License as published by the Free Software
@@ -62,6 +63,42 @@ public class HillsRenderConfig {
         HillshadingBitmap ret = tileSource.getHillshadingBitmap(latitudeOfSouthWestCorner, longitudeOfSouthWestCorner, zoomLevel, pxPerLat, pxPerLon, color);
 
         return ret;
+    }
+
+    /**
+     * Like {@link #getShadingTile}, but returns a lease that must be closed when the bitmap is no longer used
+     * (drawn, or merged into a neighbor). This allows the tile source to recycle bitmaps that are no longer in use,
+     * see {@link MemoryCachingHgtReaderTileSource#setRecycleEvictedBitmaps(boolean)}.
+     * <p>
+     * If the tile source does not recycle bitmaps, this wraps {@link #getShadingTile} in an unmanaged lease.
+     *
+     * @return A lease on the bitmap, or null if there is no data.
+     */
+    public HillshadingBitmapLease acquireShadingTile(int latitudeOfSouthWestCorner, int longitudeOfSouthWestCorner, int zoomLevel, double pxPerLat, double pxPerLon, int color) throws ExecutionException, InterruptedException {
+        ShadeTileSource tileSource = this.tileSource;
+        if (tileSource == null) return null;
+
+        if (!tileSource.isRecycleEvictedBitmaps()) {
+            return HillshadingBitmapLease.unmanaged(getShadingTile(latitudeOfSouthWestCorner, longitudeOfSouthWestCorner, zoomLevel, pxPerLat, pxPerLon, color));
+        }
+
+        return tileSource.acquireHillshadingBitmap(latitudeOfSouthWestCorner, longitudeOfSouthWestCorner, zoomLevel, pxPerLat, pxPerLon, color);
+    }
+
+    /**
+     * @return Whether the tile source may recycle bitmaps once their leases are closed.
+     */
+    public boolean isRecycleEvictedBitmaps() {
+        ShadeTileSource tileSource = this.tileSource;
+        return tileSource != null && tileSource.isRecycleEvictedBitmaps();
+    }
+
+    /**
+     * Release cached bitmaps that are not in use, e.g. on memory pressure.
+     */
+    public void clearMemory() {
+        ShadeTileSource tileSource = this.tileSource;
+        if (tileSource != null) tileSource.clearMemory();
     }
 
     public float getMagnitudeScaleFactor() {

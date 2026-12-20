@@ -1,6 +1,7 @@
 /*
  * Copyright 2017 usrusr
  * Copyright 2024 Sublimis
+ * Copyright 2026 jhotadhari
  *
  * This program is free software: you can redistribute it and/or modify it under the
  * terms of the GNU Lesser General Public License as published by the Free Software
@@ -46,9 +47,27 @@ public class AndroidHillshadingBitmap extends AndroidBitmap implements Hillshadi
         final android.graphics.Bitmap myBitmap = bitmap;
 
         if (myBitmap != null) {
-            retVal = bitmap.getAllocationByteCount();
+            retVal = myBitmap.getAllocationByteCount();
         }
 
         return retVal;
+    }
+
+    /**
+     * Hill shading bitmaps are large, and they are only destroyed by a hill shading cache with eager recycling enabled,
+     * once nothing uses them any more. So they are recycled right away instead of being kept in the reuse pool.
+     * <p>
+     * Synchronized on the mutex, which readers hold while drawing or merging the bitmap.
+     */
+    @Override
+    protected void destroyBitmap() {
+        synchronized (getMutex()) {
+            final android.graphics.Bitmap myBitmap = this.bitmap;
+            this.bitmap = null;
+
+            if (myBitmap != null && !myBitmap.isRecycled()) {
+                myBitmap.recycle();
+            }
+        }
     }
 }

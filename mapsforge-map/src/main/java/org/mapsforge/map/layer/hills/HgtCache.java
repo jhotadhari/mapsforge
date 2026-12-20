@@ -2,6 +2,7 @@
  * Copyright 2017-2022 usrusr
  * Copyright 2019 devemux86
  * Copyright 2024 Sublimis
+ * Copyright 2026 jhotadhari
  *
  * This program is free software: you can redistribute it and/or modify it under the
  * terms of the GNU Lesser General Public License as published by the Free Software
@@ -33,6 +34,7 @@ import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
@@ -71,13 +73,47 @@ public class HgtCache {
 
     protected final AtomicReference<HillShadingThreadPool> ThreadPool = new AtomicReference<>(null);
 
+    /**
+     * Whether evicted bitmaps are recycled eagerly, see {@link #HgtCache(DemFolder, GraphicFactory, int, ShadingAlgorithm, int, int, long, boolean)}.
+     */
+    protected final boolean recycleEvictedBitmaps;
+
+    /**
+     * Bitmap cache used instead of {@link #lruCache} when {@link #recycleEvictedBitmaps} is enabled, otherwise null.
+     */
+    private final LeasedBitmapCache<LeaseKey> leasedCache;
+
     public HgtCache(DemFolder demFolder, GraphicFactory graphicsFactory, int padding, ShadingAlgorithm algorithm, int cacheMinCount, int cacheMaxCount, long cacheMaxBytes) {
+        this(demFolder, graphicsFactory, padding, algorithm, cacheMinCount, cacheMaxCount, cacheMaxBytes, false);
+    }
+
+    /**
+     * @param recycleEvictedBitmaps If {@code true}, bitmaps are recycled as soon as they are evicted from the cache and no
+     *                              longer leased, instead of being left to the garbage collector. Readers should then use
+     *                              {@link #acquireHillshadingBitmap} and close the lease when done. Bitmaps handed out by
+     *                              {@link #getHillshadingBitmap} are never recycled, since those callers cannot release them.
+     *                              Default is {@code false}.
+     */
+    public HgtCache(DemFolder demFolder, GraphicFactory graphicsFactory, int padding, ShadingAlgorithm algorithm, int cacheMinCount, int cacheMaxCount, long cacheMaxBytes, boolean recycleEvictedBitmaps) {
         this.demFolder = demFolder;
         this.graphicsFactory = graphicsFactory;
         this.shadingAlgorithm = algorithm;
         this.padding = padding;
 
         this.lruCache = new Lru(cacheMinCount, cacheMaxCount, cacheMaxBytes);
+
+        this.recycleEvictedBitmaps = recycleEvictedBitmaps;
+        if (recycleEvictedBitmaps) {
+            this.leasedCache = new LeasedBitmapCache<>(cacheMinCount, cacheMaxCount, cacheMaxBytes, new LeasedBitmapCache.Disposer() {
+                @Override
+                public void dispose(HillshadingBitmap bitmap) {
+                    // Nothing else counts references on hill shading bitmaps, so the first decrement destroys the bitmap.
+                    bitmap.decrementRefCount();
+                }
+            });
+        } else {
+            this.leasedCache = null;
+        }
 
         this.hgtFiles = new LazyFuture<Map<TileKey, HgtFileInfo>>() {
             final Deque<SilentFutureTask> myTasks = new ConcurrentLinkedDeque<>();
@@ -163,7 +199,26 @@ public class HgtCache {
         };
     }
 
+    /**
+     * If {@link #recycleEvictedBitmaps} is enabled, the returned bitmap is never recycled (callers of this method cannot
+     * release it). Prefer {@link #acquireHillshadingBitmap} in that case.
+     */
     public HillshadingBitmap getHillshadingBitmap(int northInt, int eastInt, int zoomLevel, double pxPerLat, double pxPerLon, int color) throws InterruptedException, ExecutionException {
+        if (this.leasedCache != null) {
+            final LeaseRequest request = createLeaseRequest(northInt, eastInt, zoomLevel, pxPerLat, pxPerLon, color);
+            if (request == null) {
+                return null;
+            }
+
+            // See below
+            blockingSumLimiter.add(request.estimateBytes, lruCache.maxBytes);
+            try {
+                return this.leasedCache.acquireUnmanaged(request.key, request.factory, request.estimateBytes);
+            } finally {
+                blockingSumLimiter.subtract(request.estimateBytes);
+            }
+        }
+
         HillshadingBitmap output = null;
 
         final HgtFileInfo hgtFileInfo = hgtFiles.get().get(new TileKey(northInt, eastInt));
@@ -192,6 +247,98 @@ public class HgtCache {
         }
 
         return output;
+    }
+
+    /**
+     * Get a lease on a hill shading bitmap. The lease must be closed when the bitmap is no longer used.
+     * <p>
+     * If {@link #recycleEvictedBitmaps} is enabled, the bitmap is recycled once it has been evicted from the cache and
+     * all its leases are closed. Otherwise, closing the lease does nothing and the bitmap is left to the garbage collector.
+     * <p>
+     * Note: with {@link #recycleEvictedBitmaps} disabled this delegates to {@link #getHillshadingBitmap}, with it enabled
+     * it does not (subclasses can customize the calculation via {@link #createHgtFileLoadFuture} in both cases).
+     *
+     * @return A lease on the bitmap, or null if there is no data.
+     */
+    public HillshadingBitmapLease acquireHillshadingBitmap(int northInt, int eastInt, int zoomLevel, double pxPerLat, double pxPerLon, int color) throws InterruptedException, ExecutionException {
+        if (this.leasedCache == null) {
+            return HillshadingBitmapLease.unmanaged(getHillshadingBitmap(northInt, eastInt, zoomLevel, pxPerLat, pxPerLon, color));
+        }
+
+        final LeaseRequest request = createLeaseRequest(northInt, eastInt, zoomLevel, pxPerLat, pxPerLon, color);
+        if (request == null) {
+            return null;
+        }
+
+        // See getHillshadingBitmap
+        blockingSumLimiter.add(request.estimateBytes, lruCache.maxBytes);
+        try {
+            return this.leasedCache.acquire(request.key, request.factory, request.estimateBytes);
+        } finally {
+            blockingSumLimiter.subtract(request.estimateBytes);
+        }
+    }
+
+    /**
+     * @return The parameters for a {@link #leasedCache} lookup, or null if there is no data.
+     */
+    private LeaseRequest createLeaseRequest(int northInt, int eastInt, final int zoomLevel, final double pxPerLat, final double pxPerLon, final int color) throws InterruptedException, ExecutionException {
+        final HgtFileInfo hgtFileInfo = hgtFiles.get().get(new TileKey(northInt, eastInt));
+
+        if (hgtFileInfo == null) {
+            return null;
+        }
+
+        final long estimateBytes = shadingAlgorithm.getOutputSizeBytes(hgtFileInfo, padding, zoomLevel, pxPerLat, pxPerLon);
+        final long cacheTag = shadingAlgorithm.getCacheTag(hgtFileInfo, padding, zoomLevel, pxPerLat, pxPerLon);
+        final LeasedBitmapCache.FutureFactory<LeaseKey> factory = new LeasedBitmapCache.FutureFactory<LeaseKey>() {
+            @Override
+            public Future<HillshadingBitmap> create(LeaseKey key) {
+                // The soft reference cache in HgtFileInfo is bypassed: it could hand out a bitmap that has been recycled
+                return createHgtFileLoadFuture(hgtFileInfo, padding, zoomLevel, pxPerLat, pxPerLon, color);
+            }
+        };
+
+        return new LeaseRequest(new LeaseKey(northInt, eastInt, cacheTag), factory, estimateBytes);
+    }
+
+    /**
+     * Release cached bitmaps that are not in use. If {@link #recycleEvictedBitmaps} is enabled they are recycled,
+     * otherwise they are only dropped from the cache.
+     */
+    public void clearMemory() {
+        if (this.leasedCache != null) {
+            this.leasedCache.clear();
+        } else {
+            this.lruCache.clear();
+        }
+    }
+
+    /**
+     * Like {@link #clearMemory()}. If {@link #recycleEvictedBitmaps} is enabled, bitmaps are also no longer kept from
+     * now on, but recycled as soon as they are no longer in use. Used when this cache is replaced or destroyed.
+     * Does not stop any threads.
+     */
+    public void closeMemory() {
+        if (this.leasedCache != null) {
+            this.leasedCache.close();
+        } else {
+            this.lruCache.clear();
+        }
+    }
+
+    /**
+     * @return Whether evicted bitmaps are recycled eagerly.
+     */
+    public boolean isRecycleEvictedBitmaps() {
+        return this.recycleEvictedBitmaps;
+    }
+
+    /**
+     * @return Configured maximum cache size. [bytes]
+     */
+    public long getCacheMaxBytes() {
+        return this.lruCache.maxBytes;
     }
 
     /**
@@ -278,6 +425,8 @@ public class HgtCache {
                 threadPool.shutdownNow();
             }
         }
+
+        closeMemory();
     }
 
     public static void mergeSameSized(HillshadingBitmap sink, HillshadingBitmap source, HillshadingBitmap.Border border, int padding, Canvas copyCanvas) {
@@ -432,6 +581,53 @@ public class HgtCache {
         }
     }
 
+    /**
+     * Key of a {@link #leasedCache} entry: the HGT tile and the shading parameters (as encoded by the cache tag).
+     */
+    private static final class LeaseKey {
+        final int north;
+        final int east;
+        final long cacheTag;
+
+        LeaseKey(int north, int east, long cacheTag) {
+            this.north = north;
+            this.east = east;
+            this.cacheTag = cacheTag;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o)
+                return true;
+            if (o == null || getClass() != o.getClass())
+                return false;
+
+            LeaseKey leaseKey = (LeaseKey) o;
+
+            return north == leaseKey.north && east == leaseKey.east && cacheTag == leaseKey.cacheTag;
+        }
+
+        @Override
+        public int hashCode() {
+            int result = north;
+            result = 31 * result + east;
+            result = 31 * result + (int) (cacheTag ^ (cacheTag >>> 32));
+            return result;
+        }
+    }
+
+    private static final class LeaseRequest {
+        final LeaseKey key;
+        final LeasedBitmapCache.FutureFactory<LeaseKey> factory;
+        final long estimateBytes;
+
+        LeaseRequest(LeaseKey key, LeasedBitmapCache.FutureFactory<LeaseKey> factory, long estimateBytes) {
+            this.key = key;
+            this.factory = factory;
+            this.estimateBytes = estimateBytes;
+        }
+    }
+
     protected static class Lru {
         protected final int minCount, maxCount;
         protected final long maxBytes;
@@ -493,6 +689,13 @@ public class HgtCache {
                 while (false == lruSet.isEmpty() && bytes + sizeBytes.get() > maxBytes) {
                     removeFirst();
                 }
+            }
+        }
+
+        public void clear() {
+            synchronized (lruSet) {
+                lruSet.clear();
+                sizeBytes.set(0);
             }
         }
     }

@@ -2,6 +2,7 @@
  * Copyright 2017 usrusr
  * Copyright 2017 oruxman
  * Copyright 2024 Sublimis
+ * Copyright 2026 jhotadhari
  *
  * This program is free software: you can redistribute it and/or modify it under the
  * terms of the GNU Lesser General Public License as published by the Free Software
@@ -28,6 +29,7 @@ import org.mapsforge.map.layer.hills.HgtCache;
 import org.mapsforge.map.layer.hills.HillShadingUtils.HillShadingThreadPool;
 import org.mapsforge.map.layer.hills.HillShadingUtils.SilentFutureTask;
 import org.mapsforge.map.layer.hills.HillsRenderConfig;
+import org.mapsforge.map.layer.hills.HillshadingBitmapLease;
 import org.mapsforge.map.layer.renderer.HillshadingContainer;
 import org.mapsforge.map.layer.renderer.ShapeContainer;
 import org.mapsforge.map.layer.renderer.ShapePaintContainer;
@@ -147,7 +149,12 @@ public class Hillshading {
 
                     if (checkZoomLevelFine(zoomLevel, hillsRenderConfig, shadingBottomLat, shadingLeftLon)) {
                         try {
-                            shadingTile = hillsRenderConfig.getShadingTile(shadingBottomLat, shadingLeftLon, zoomLevel, pxPerLat, pxPerLon, effectiveColor);
+                            final HillshadingBitmapLease shadingLease = hillsRenderConfig.acquireShadingTile(shadingBottomLat, shadingLeftLon, zoomLevel, pxPerLat, pxPerLon, effectiveColor);
+                            if (shadingLease != null) {
+                                // Keeps the bitmap from being recycled until the render context is destroyed, i.e. after drawing
+                                renderContext.addHillshadingLease(shadingLease);
+                                shadingTile = shadingLease.getBitmap();
+                            }
                         } catch (Exception e) {
                             LOGGER.log(Level.SEVERE, e.toString(), e);
                         }
@@ -321,6 +328,41 @@ public class Hillshading {
         return neighbor;
     }
 
+    /**
+     * Like {@link #getNeighbor}, but returns a lease that must be closed when the neighbor is no longer used.
+     * If the tile source does not recycle bitmaps, this wraps {@link #getNeighbor} in an unmanaged lease.
+     *
+     * @return A lease on the neighbor bitmap, or null if there is none.
+     */
+    protected HillshadingBitmapLease acquireNeighbor(HillsRenderConfig hillsRenderConfig, HillshadingBitmap.Border border, int shadingBottomLat, int shadingLeftLon, int zoomLevel, double pxPerLat, double pxPerLon, int effectiveColor) {
+
+        if (!hillsRenderConfig.isRecycleEvictedBitmaps()) {
+            return HillshadingBitmapLease.unmanaged(getNeighbor(hillsRenderConfig, border, shadingBottomLat, shadingLeftLon, zoomLevel, pxPerLat, pxPerLon, effectiveColor));
+        }
+
+        HillshadingBitmapLease neighbor = null;
+        try {
+            switch (border) {
+                case NORTH:
+                    neighbor = hillsRenderConfig.acquireShadingTile(shadingBottomLat + ShadingLatStep, shadingLeftLon, zoomLevel, pxPerLat, pxPerLon, effectiveColor);
+                    break;
+                case SOUTH:
+                    neighbor = hillsRenderConfig.acquireShadingTile(shadingBottomLat - ShadingLatStep, shadingLeftLon, zoomLevel, pxPerLat, pxPerLon, effectiveColor);
+                    break;
+                case EAST:
+                    neighbor = hillsRenderConfig.acquireShadingTile(shadingBottomLat, shadingLeftLon + ShadingLonStep, zoomLevel, pxPerLat, pxPerLon, effectiveColor);
+                    break;
+                case WEST:
+                    neighbor = hillsRenderConfig.acquireShadingTile(shadingBottomLat, shadingLeftLon - ShadingLonStep, zoomLevel, pxPerLat, pxPerLon, effectiveColor);
+                    break;
+            }
+        } catch (Exception e) {
+            LOGGER.log(Level.SEVERE, e.toString(), e);
+        }
+
+        return neighbor;
+    }
+
     protected void mergePaddingOnBitmap(HillshadingBitmap center, HillshadingBitmap neighbor, HillshadingBitmap.Border border, int padding) {
         if (neighbor != null && padding > 0) {
             final Canvas copyCanvas = graphicFactory.createCanvas();
@@ -331,8 +373,14 @@ public class Hillshading {
 
     protected void mergeNeighbor(HillshadingBitmap monoBitmap, int padding, HillsRenderConfig hillsRenderConfig, HillshadingBitmap.Border border, int shadingBottomLat, int shadingLeftLon, int zoomLevel, double pxPerLat, double pxPerLon, int effectiveColor) {
         if (monoBitmap != null && padding > 0) {
-            final HillshadingBitmap neighbor = getNeighbor(hillsRenderConfig, border, shadingBottomLat, shadingLeftLon, zoomLevel, pxPerLat, pxPerLon, effectiveColor);
-            mergePaddingOnBitmap(monoBitmap, neighbor, border, padding);
+            final HillshadingBitmapLease neighbor = acquireNeighbor(hillsRenderConfig, border, shadingBottomLat, shadingLeftLon, zoomLevel, pxPerLat, pxPerLon, effectiveColor);
+            if (neighbor != null) {
+                try {
+                    mergePaddingOnBitmap(monoBitmap, neighbor.getBitmap(), border, padding);
+                } finally {
+                    neighbor.close();
+                }
+            }
         }
     }
 }

@@ -1,6 +1,7 @@
 /*
  * Copyright 2017-2022 usrusr
  * Copyright 2024 Sublimis
+ * Copyright 2026 jhotadhari
  *
  * This program is free software: you can redistribute it and/or modify it under the
  * terms of the GNU Lesser General Public License as published by the Free Software
@@ -45,6 +46,8 @@ public class MemoryCachingHgtReaderTileSource implements ShadeTileSource {
     private HgtCache currentCache;
     private DemFolder demFolder;
     private ShadingAlgorithm algorithm;
+    private volatile long cacheMaxBytes = CacheMaxBytes;
+    private volatile boolean recycleEvictedBitmaps = false;
 
     /**
      * 2024-10: This no longer affects performance as much as before, so it simply should be set to {@code true}.
@@ -81,7 +84,14 @@ public class MemoryCachingHgtReaderTileSource implements ShadeTileSource {
         if (isNewCacheNeeded()) {
             synchronized (graphicsFactory) {
                 if (isNewCacheNeeded()) {
-                    this.currentCache = new HgtCache(demFolder, graphicsFactory, padding, algorithm, CacheMinCount, CacheMaxCount, CacheMaxBytes);
+                    final HgtCache previousCache = this.currentCache;
+                    this.currentCache = new HgtCache(demFolder, graphicsFactory, padding, algorithm, CacheMinCount, CacheMaxCount, cacheMaxBytes, recycleEvictedBitmaps);
+
+                    if (previousCache != null) {
+                        // Bitmaps still in use by other threads are released when their leases are closed.
+                        // The algorithm may be shared with the new cache, so it must not be destroyed here.
+                        previousCache.closeMemory();
+                    }
                 }
             }
         }
@@ -92,7 +102,9 @@ public class MemoryCachingHgtReaderTileSource implements ShadeTileSource {
     protected boolean isNewCacheNeeded() {
         return (this.currentCache == null
                 || !demFolder.equals(this.currentCache.demFolder)
-                || !algorithm.equals(this.currentCache.shadingAlgorithm));
+                || !algorithm.equals(this.currentCache.shadingAlgorithm)
+                || cacheMaxBytes != this.currentCache.getCacheMaxBytes()
+                || recycleEvictedBitmaps != this.currentCache.isRecycleEvictedBitmaps());
     }
 
     @Override
@@ -109,6 +121,26 @@ public class MemoryCachingHgtReaderTileSource implements ShadeTileSource {
         }
 
         return this.currentCache.getHillshadingBitmap(latitudeOfSouthWestCorner, longitudeOfSouthWestCorner, zoomLevel, pxPerLat, pxPerLon, color);
+    }
+
+    @Override
+    public HillshadingBitmapLease acquireHillshadingBitmap(int latitudeOfSouthWestCorner, int longitudeOfSouthWestCorner, int zoomLevel, double pxPerLat, double pxPerLon, int color) throws ExecutionException, InterruptedException {
+        final HgtCache cache = latestCache();
+
+        if (cache == null) {
+            return null;
+        }
+
+        return cache.acquireHillshadingBitmap(latitudeOfSouthWestCorner, longitudeOfSouthWestCorner, zoomLevel, pxPerLat, pxPerLon, color);
+    }
+
+    @Override
+    public void clearMemory() {
+        final HgtCache cache = this.currentCache;
+
+        if (cache != null) {
+            cache.clearMemory();
+        }
     }
 
     @Override
@@ -157,7 +189,30 @@ public class MemoryCachingHgtReaderTileSource implements ShadeTileSource {
     }
 
     public long getCacheMaxBytes() {
-        return CacheMaxBytes;
+        return cacheMaxBytes;
+    }
+
+    /**
+     * @param cacheMaxBytes Maximum size of cached bitmaps. Bitmaps in use may exceed it temporarily. [bytes]
+     *                      Default is {@code MAX_MEMORY_MB / 10}.
+     */
+    public void setCacheMaxBytes(long cacheMaxBytes) {
+        this.cacheMaxBytes = cacheMaxBytes;
+    }
+
+    @Override
+    public boolean isRecycleEvictedBitmaps() {
+        return recycleEvictedBitmaps;
+    }
+
+    /**
+     * @param recycleEvictedBitmaps If {@code true}, bitmaps are recycled as soon as they are evicted from the cache and
+     *                              no longer leased (see {@link #acquireHillshadingBitmap}), instead of being left to the
+     *                              garbage collector. Bitmaps handed out by {@link #getHillshadingBitmap} are never
+     *                              recycled. Default is {@code false}.
+     */
+    public void setRecycleEvictedBitmaps(boolean recycleEvictedBitmaps) {
+        this.recycleEvictedBitmaps = recycleEvictedBitmaps;
     }
 
     public boolean isEnableInterpolationOverlap() {

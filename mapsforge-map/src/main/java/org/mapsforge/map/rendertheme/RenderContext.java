@@ -1,6 +1,7 @@
 /*
  * Copyright 2015 Ludwig M Brinckmann
  * Copyright 2024 Sublimis
+ * Copyright 2026 jhotadhari
  *
  * This program is free software: you can redistribute it and/or modify it under the
  * terms of the GNU Lesser General Public License as published by the Free Software
@@ -18,6 +19,7 @@ package org.mapsforge.map.rendertheme;
 import org.mapsforge.core.graphics.GraphicFactory;
 import org.mapsforge.core.mapelements.MapElementContainer;
 import org.mapsforge.core.model.Tile;
+import org.mapsforge.map.layer.hills.HillshadingBitmapLease;
 import org.mapsforge.map.layer.renderer.CanvasRasterer;
 import org.mapsforge.map.layer.renderer.RendererJob;
 import org.mapsforge.map.layer.renderer.ShapePaintContainer;
@@ -50,6 +52,10 @@ public class RenderContext {
     protected final List<MapElementContainer> labels;
     protected final List<List<List<ShapePaintContainer>>> ways;
 
+    // Leases on hill shading bitmaps referenced from ways, released in destroy()
+    private final List<HillshadingBitmapLease> hillshadingLeases = new ArrayList<>();
+    private boolean hillshadingLeasesReleased = false;
+
 
     public RenderContext(RendererJob rendererJob, GraphicFactory graphicFactory) throws InterruptedException, ExecutionException {
         this.rendererJob = rendererJob;
@@ -62,7 +68,42 @@ public class RenderContext {
     }
 
     public void destroy() {
-        this.canvasRasterer.destroy();
+        try {
+            this.canvasRasterer.destroy();
+        } finally {
+            releaseHillshadingLeases();
+        }
+    }
+
+    /**
+     * Keeps a lease on a hill shading bitmap until this render context is destroyed, i.e. until the bitmap has been drawn
+     * (or will not be drawn any more). Thread-safe.
+     * <p>
+     * A lease added after {@link #destroy()} is closed right away. This can happen when a rendering thread is interrupted
+     * and returns while hill shading tasks are still running.
+     */
+    public void addHillshadingLease(HillshadingBitmapLease lease) {
+        synchronized (this.hillshadingLeases) {
+            if (!this.hillshadingLeasesReleased) {
+                this.hillshadingLeases.add(lease);
+                return;
+            }
+        }
+
+        lease.close();
+    }
+
+    private void releaseHillshadingLeases() {
+        final List<HillshadingBitmapLease> leases;
+        synchronized (this.hillshadingLeases) {
+            this.hillshadingLeasesReleased = true;
+            leases = new ArrayList<>(this.hillshadingLeases);
+            this.hillshadingLeases.clear();
+        }
+
+        for (HillshadingBitmapLease lease : leases) {
+            lease.close();
+        }
     }
 
     public void setDrawingLayer(byte layer) {
